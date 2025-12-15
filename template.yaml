@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: YouTube Content Analysis Service with AWS Bedrock
+
+# 전역 설정
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 30
+    MemorySize: 512
+    Architectures:
+      - arm64
+    Environment:
+      Variables:
+        S3_CACHE_BUCKET: !Ref CacheBucket
+        LOG_LEVEL: INFO
+
+# 파라미터 정의
+Parameters:
+  YouTubeApiKey:
+    Type: String
+    NoEcho: true
+    Description: YouTube Data API Key
+    
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+
+Resources:
+  # API Gateway
+  ApiGateway:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'GET,POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+        AllowOrigin: "'*'"
+      Auth:
+        ApiKeyRequired: true
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          UsagePlanName: YouTubeAnalysisUsagePlan
+          Quota:
+            Limit: 1000
+            Period: DAY
+          Throttle:
+            RateLimit: 100
+            BurstLimit: 200
+
+  # Lambda Function 1: Query Translator
+  QueryTranslatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/query_translator/
+      Handler: app.lambda_handler
+      Description: Translate user search query to target language using Bedrock Claude
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+          BEDROCK_REGION: us-east-1
+      Policies:
+        - Statement:
+          - Sid: BedrockInvokePolicy
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+            Resource: 
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0'
+        - CloudWatchLogsFullAccess
+      Events:
+        TranslateQuery:
+          Type: Api
+          Properties:
+            Path: /v1/translate/query
+            Method: post
+            RestApiId: !Ref ApiGateway
+
+  # Lambda Function 2: Script Extractor
+  ScriptExtractorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/script_extractor/
+      Handler: app.lambda_handler
+      Description: Extract and translate YouTube video transcripts
+      Timeout: 60
+      MemorySize: 1024
+      Environment:
+        Variables:
+          YOUTUBE_API_KEY: !Ref YouTubeApiKey
+          TRANSLATE_REGION: us-east-1
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CacheBucket
+        - Statement:
+          - Sid: TranslatePolicy
+            Effect: Allow
+            Action:
+              - translate:TranslateText
+            Resource: '*'
+        - CloudWatchLogsFullAccess
+      Events:
+        ExtractScript:
+          Type: Api
+          Properties:
+            Path: /v1/video/transcript/{video_id}
+            Method: get
+            RestApiId: !Ref ApiGateway
+
+  # Lambda Function 3: Content Summarizer
+  ContentSummarizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/content_summarizer/
+      Handler: app.lambda_handler
+      Description: Summarize video content using Bedrock Claude with 200K context
+      Timeout: 90
+      MemorySize: 2048
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+          BEDROCK_REGION: us-east-1
+          MAX_TOKENS: 150000
+      Policies:
+        - Statement:
+          - Sid: BedrockInvokePolicy
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+            Resource: 
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0'
+        - CloudWatchLogsFullAccess
+      Events:
+        Summarize:
+          Type: Api
+          Properties:
+            Path: /v1/video/summarize
+            Method: post
+            RestApiId: !Ref ApiGateway
+
+  # Lambda Function 4: Video Analyzer (Combined workflow)
+  VideoAnalyzerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/video_analyzer/
+      Handler: app.lambda_handler
+      Description: Complete video analysis workflow (translate + extract + summarize)
+      Timeout: 120
+      MemorySize: 2048
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+          BEDROCK_REGION: us-east-1
+          YOUTUBE_API_KEY: !Ref YouTubeApiKey
+          TRANSLATE_REGION: us-east-1
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CacheBucket
+        - Statement:
+          - Sid: BedrockInvokePolicy
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+            Resource: 
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0'
+          - Sid: TranslatePolicy
+            Effect: Allow
+            Action:
+              - translate:TranslateText
+            Resource: '*'
+        - CloudWatchLogsFullAccess
+      Events:
+        AnalyzeVideo:
+          Type: Api
+          Properties:
+            Path: /v1/video/analyze
+            Method: post
+            RestApiId: !Ref ApiGateway
+
+  # S3 Bucket for caching
+  CacheBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-cache-bucket-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldTranscripts
+            Status: Enabled
+            ExpirationInDays: 7
+            Prefix: cache/transcripts/
+          - Id: DeleteOldSummaries
+            Status: Enabled
+            ExpirationInDays: 30
+            Prefix: cache/summaries/
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # CloudWatch Log Groups
+  QueryTranslatorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${QueryTranslatorFunction}'
+      RetentionInDays: 7
+
+  ScriptExtractorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ScriptExtractorFunction}'
+      RetentionInDays: 7
+
+  ContentSummarizerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ContentSummarizerFunction}'
+      RetentionInDays: 7
+
+  VideoAnalyzerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${VideoAnalyzerFunction}'
+      RetentionInDays: 7
+
+# 출력값
+Outputs:
+  ApiEndpoint:
+    Description: "API Gateway endpoint URL"
+    Value: !Sub "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+    Export:
+      Name: !Sub "${AWS::StackName}-ApiEndpoint"
+
+  ApiKey:
+    Description: "API Key ID (retrieve actual key from AWS Console)"
+    Value: !Ref ApiGatewayApiKey
+
+  CacheBucketName:
+    Description: "S3 Cache Bucket Name"
+    Value: !Ref CacheBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-CacheBucket"
+
+  QueryTranslatorFunctionArn:
+    Description: "Query Translator Lambda Function ARN"
+    Value: !GetAtt QueryTranslatorFunction.Arn
+
+  ScriptExtractorFunctionArn:
+    Description: "Script Extractor Lambda Function ARN"
+    Value: !GetAtt ScriptExtractorFunction.Arn
+
+  ContentSummarizerFunctionArn:
+    Description: "Content Summarizer Lambda Function ARN"
+    Value: !GetAtt ContentSummarizerFunction.Arn
+
+  VideoAnalyzerFunctionArn:
+    Description: "Video Analyzer Lambda Function ARN"
+    Value: !GetAtt VideoAnalyzerFunction.Arn
