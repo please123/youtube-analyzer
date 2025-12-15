@@ -182,6 +182,36 @@ Resources:
             Method: post
             RestApiId: !Ref ApiGateway
 
+  # Lambda Function 5: Related Query Suggester (LilysAI style)
+  RelatedQuerySuggesterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: functions/related_query_suggester/
+      Handler: app.lambda_handler
+      Description: Suggest related queries based on user search history and clicked videos
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: anthropic.claude-3-5-sonnet-20241022-v2:0
+          BEDROCK_REGION: us-east-1
+      Policies:
+        - Statement:
+          - Sid: BedrockInvokePolicy
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+            Resource: 
+              - !Sub 'arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-3-5-sonnet-20241022-v2:0'
+        - CloudWatchLogsFullAccess
+      Events:
+        SuggestQueries:
+          Type: Api
+          Properties:
+            Path: /v1/suggest/queries
+            Method: post
+            RestApiId: !Ref ApiGateway
+
   # S3 Bucket for caching
   CacheBucket:
     Type: AWS::S3::Bucket
@@ -232,6 +262,12 @@ Resources:
       LogGroupName: !Sub '/aws/lambda/${VideoAnalyzerFunction}'
       RetentionInDays: 7
 
+  RelatedQuerySuggesterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${RelatedQuerySuggesterFunction}'
+      RetentionInDays: 7
+
 # 출력값
 Outputs:
   ApiEndpoint:
@@ -265,3 +301,7 @@ Outputs:
   VideoAnalyzerFunctionArn:
     Description: "Video Analyzer Lambda Function ARN"
     Value: !GetAtt VideoAnalyzerFunction.Arn
+
+  RelatedQuerySuggesterFunctionArn:
+    Description: "Related Query Suggester Lambda Function ARN"
+    Value: !GetAtt RelatedQuerySuggesterFunction.Arn

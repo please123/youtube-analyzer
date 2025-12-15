@@ -194,3 +194,49 @@ class APIClient:
         except Exception as e:
             logger.error(f"Unexpected error: {e}")
             return None
+    
+    def suggest_related_queries(
+        self,
+        query: str,
+        query_history: list = None,
+        search_results: list = None,
+        clicked_results: list = None
+    ) -> Optional[list]:
+        """
+        연관 검색어 추천 (LilysAI 스타일)
+        
+        Args:
+            query: 현재 검색 쿼리
+            query_history: 이전 검색 쿼리 목록
+            search_results: 검색 결과 영상 메타데이터
+            clicked_results: 사용자가 클릭한 영상 메타데이터
+        
+        Returns:
+            연관 검색어 목록 [{"query": "...", "reason": "..."}, ...]
+        """
+        try:
+            url = f"{self.api_endpoint}/v1/suggest/queries"
+            payload = {
+                "query": query,
+                "query_history": query_history or [],
+                "search_results": search_results or [],
+                "clicked_results": clicked_results or []
+            }
+            
+            logger.info(f"Suggesting related queries for: {query}")
+            response = requests.post(url, json=payload, headers=self.headers, timeout=30)
+            response.raise_for_status()
+            
+            data = response.json()
+            if data.get('status') == 'success':
+                return data['data'].get('suggested_queries', [])
+            else:
+                logger.error(f"Query suggestion failed: {data.get('error', {})}")
+                return None
+                
+        except requests.exceptions.RequestException as e:
+            logger.error(f"API request error: {e}")
+            return None
+        except Exception as e:
+            logger.error(f"Unexpected error: {e}")
+            return None
